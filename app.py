@@ -467,6 +467,7 @@ def _assemble_store_data(parsed_items: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
     アップロードされた全ファイルのパース結果を店舗別に統合する。
     同じファイルを再アップロードしても数値が倍にならないよう、毎回クリーンに構築する。
+    商品別日次実績が複数ファイル（例：11月分＋12月分）ある場合は、(店舗, 日付)単位で上書き統合する。
     """
     store_data: Dict[str, Any] = {
         "product_daily": None,
@@ -478,15 +479,35 @@ def _assemble_store_data(parsed_items: List[Dict[str, Any]]) -> Dict[str, Any]:
         "promo": {},
     }
 
+    prod_filenames: List[str] = []
+    prod_sheets: List[str] = []
+    prod_by_store_date: Dict[str, Dict[dt.date, List[Dict[str, Any]]]] = {s: {} for s in YS_STORES}
+    prod_acquired: Dict[str, set] = {s: set() for s in YS_STORES}
+    prod_missing_date_errors: List[Dict[str, Any]] = []
+    has_prod_file = False
+
     for item in parsed_items:
         ftype = item["file_type"]
         store = item["store"]
         data = item["data"]
 
         if ftype == "product_daily" and data:
-            store_data["product_daily"] = data
-            store_data["product_daily_filename"] = item.get("filename", "")
-            store_data["product_daily_sheets"] = item.get("sheetnames", [])
+            has_prod_file = True
+            fname = item.get("filename", "")
+            if fname and fname not in prod_filenames:
+                prod_filenames.append(fname)
+            for sn in item.get("sheetnames", []):
+                if sn not in prod_sheets:
+                    prod_sheets.append(sn)
+            for st_id in YS_STORES:
+                acq_dates = data.get("acquired_dates_by_store", {}).get(st_id, set())
+                recs_for_date: Dict[dt.date, List[Dict[str, Any]]] = {d: [] for d in acq_dates}
+                for rec in data.get("records_by_store", {}).get(st_id, []):
+                    recs_for_date.setdefault(rec["date"], []).append(rec)
+                for d in acq_dates:
+                    prod_acquired[st_id].add(d)
+                    prod_by_store_date[st_id][d] = recs_for_date.get(d, [])
+            prod_missing_date_errors.extend(data.get("missing_date_errors", []))
         elif ftype == "store_sales" and store in YS_STORES and data:
             store_data["store_sales"][store] = data
             store_data["store_sales_filenames"][store] = item.get("filename", "")
@@ -497,6 +518,19 @@ def _assemble_store_data(parsed_items: List[Dict[str, Any]]) -> Dict[str, Any]:
         elif ftype == "vip_stamp" and data:
             for st_id, vip_map in data.items():
                 store_data["promo"].setdefault(st_id, {})["vip_stamp"] = vip_map
+
+    if has_prod_file:
+        merged_records: Dict[str, List[Dict[str, Any]]] = {s: [] for s in YS_STORES}
+        for st_id in YS_STORES:
+            for d in sorted(prod_by_store_date[st_id].keys()):
+                merged_records[st_id].extend(prod_by_store_date[st_id][d])
+        store_data["product_daily"] = {
+            "records_by_store": merged_records,
+            "acquired_dates_by_store": prod_acquired,
+            "missing_date_errors": prod_missing_date_errors,
+        }
+        store_data["product_daily_filename"] = "、".join(prod_filenames)
+        store_data["product_daily_sheets"] = prod_sheets
 
     return store_data
 
