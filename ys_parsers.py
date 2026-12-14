@@ -128,18 +128,23 @@ def detect_excel_type(wb: openpyxl.Workbook, filename: str = "") -> Tuple[str, O
         if "VIPスタンプ" in joined or "VIP会員数" in joined:
             return "vip_stamp", None  # 複数店舗シートを含む
 
-    # 2. 店舗売上管理表: 「全体データ」シートがあり、売上合計値/前年売上/注文数合計
-    if "全体データ" in sheets:
-        ws_all = wb["全体データ"]
+    # 2. 店舗売上管理表: 「全体データ」シート（空白揺れ含む）がある場合
+    stripped_map = {s.strip(): s for s in sheets}
+    if "全体データ" in stripped_map:
+        ws_all = wb[stripped_map["全体データ"]]
         a1 = str(ws_all["A1"].value or "").strip().upper()
         store = a1 if a1 in YS_STORES else infer_store_from_filename(filename)
         return "store_sales", store
 
-    # 各シートの1行目見出しを検査
+    # 各シートの1～3行目見出しを検査
     for sname in sheets:
         ws = wb[sname]
-        row1 = [str(v).strip() if v is not None else "" for v in next(ws.iter_rows(min_row=1, max_row=1, values_only=True), [])]
+        rows_head = list(ws.iter_rows(min_row=1, max_row=3, values_only=True))
+        row1 = [str(v).strip() if v is not None else "" for v in (rows_head[0] if rows_head else [])]
         joined = " ".join(row1)
+        joined_head = " ".join(
+            str(v).strip() for r in rows_head for v in r if v is not None
+        )
 
         if "利用金額(請求額)" in joined and "売上金額" in joined:
             return "item_match", infer_store_from_filename(filename)
@@ -155,6 +160,15 @@ def detect_excel_type(wb: openpyxl.Workbook, filename: str = "") -> Tuple[str, O
             return "line_sales", infer_store_from_filename(filename)
         if "VIPスタンプ" in joined or "VIP会員数" in joined:
             return "vip_stamp", None
+        if (
+            "売上合計値" in joined_head
+            and "前年売上" in joined_head
+            and ("注文数" in joined_head or "前年比" in joined_head)
+            and "商品コード" not in joined_head
+        ):
+            a1 = str(rows_head[0][0] or "").strip().upper() if rows_head and rows_head[0] else ""
+            store = a1 if a1 in YS_STORES else infer_store_from_filename(filename)
+            return "store_sales", store
 
     return "unknown", infer_store_from_filename(filename)
 
@@ -228,27 +242,47 @@ def parse_store_sales(wb: openpyxl.Workbook) -> Dict[str, Any]:
     monthly_budgets: Dict[Tuple[int, int], float] = {}
 
     for sname in wb.sheetnames:
-        if sname == "全体データ":
+        if sname.strip() in ("全体データ", "全体", "サマリー", "集計"):
             continue
         ws = wb[sname]
-        rows = list(ws.iter_rows(min_row=1, max_col=19, values_only=True))
+        rows = list(ws.iter_rows(min_row=1, max_col=25, values_only=True))
         if not rows:
             continue
-        # N2 (index 13) に月予算が入っている
+
+        # ヘッダ行から列位置を特定（見つからない場合はYS1既定列を使用）
+        col_date, col_sales, col_yoy, col_orders, col_units, col_budget = 0, 2, 3, 6, 7, 13
+        header_idx = 0
+        for idx_r, r in enumerate(rows[:3]):
+            r_strs = [str(v).strip() if v is not None else "" for v in r]
+            if "日付" in r_strs and "売上合計値" in r_strs:
+                header_idx = idx_r
+                col_date = r_strs.index("日付")
+                col_sales = r_strs.index("売上合計値")
+                if "前年売上" in r_strs:
+                    col_yoy = r_strs.index("前年売上")
+                if "注文数合計" in r_strs:
+                    col_orders = r_strs.index("注文数合計")
+                if "注文点数合計" in r_strs:
+                    col_units = r_strs.index("注文点数合計")
+                if "月予算" in r_strs:
+                    col_budget = r_strs.index("月予算")
+                break
+
+        # 月予算はヘッダ直下の行の col_budget に入っている
         budget_val = None
-        if len(rows) >= 2 and len(rows[1]) > 13:
-            budget_val = _to_number(rows[1][13])
+        if len(rows) > header_idx + 1 and len(rows[header_idx + 1]) > col_budget:
+            budget_val = _to_number(rows[header_idx + 1][col_budget])
 
         sheet_ym = None
-        for row in rows[1:]:
-            d = _to_date(row[0] if len(row) > 0 else None)
+        for row in rows[header_idx + 1 :]:
+            d = _to_date(row[col_date] if len(row) > col_date else None)
             if d is None:
                 continue
             sheet_ym = (d.year, d.month)
-            sales = _to_number(row[2] if len(row) > 2 else None)
-            yoy_sales = _to_number(row[3] if len(row) > 3 else None)
-            orders = _to_number(row[6] if len(row) > 6 else None)
-            units = _to_number(row[7] if len(row) > 7 else None)
+            sales = _to_number(row[col_sales] if len(row) > col_sales else None)
+            yoy_sales = _to_number(row[col_yoy] if len(row) > col_yoy else None)
+            orders = _to_number(row[col_orders] if len(row) > col_orders else None)
+            units = _to_number(row[col_units] if len(row) > col_units else None)
             # 未来日等で売上・注文数ともに空欄の日は未確定として登録しない（前年売上のみ登録）
             daily[d] = {
                 "date": d,
